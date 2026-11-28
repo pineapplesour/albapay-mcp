@@ -20,6 +20,13 @@ def render(result: dict, audience: str = "worker_request", worker_name: str = ""
                 f"합계(세전): {fmt_won(result['gross_pay'])}"]
         if wa_weeks:
             body.append(f"주휴수당은 주 15시간 이상 개근한 {len(wa_weeks)}주에 대해 넣었습니다.")
+        for w in result["weeks"]:
+            st = w["weekly_allowance"]
+            if st["status"] == "not_eligible" and "결근" in st["reason"]:
+                d = st["reason"].split("결근(")[1].split(")")[0]
+                body.append(f"{w['week'][5:10].replace('-', '/')} 주는 {d.replace('2026-', '').replace('2027-', '')} 결근으로 주휴수당이 없습니다.")
+            elif st["status"] == "carried_over":
+                body.append(f"{w['week'][5:10].replace('-', '/')} 주 주휴수당은 다음 정산 때 드립니다.")
         body.append("공제(3.3% 또는 4대보험)는 별도로 안내드립니다.")
     else:
         head = f"사장님 안녕하세요{', ' + name + '입니다' if name else ''}. {period} 급여를 근무 기록으로 다시 계산해 보았습니다."

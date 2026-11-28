@@ -120,3 +120,13 @@ def test_message_matches_calculation(url):
             return json.loads(a.content[0].text), json.loads(b.content[0].text)
     a, b = run(go())
     assert a["gross_pay"] == b["gross_pay"]
+
+
+def test_labor_day_via_http(url):
+    async def go():
+        async with Client(url) as c:
+            r = await c.call_tool("calculate_pay", {"shifts": [{"date": "2026-05-01", "start": "09:00", "end": "18:00", "break_minutes": 60}],
+                                                    "hourly_wage": 10500, "workplace_size": "5plus", "contract_daily_hours": 8,
+                                                    "holidays": [{"date": "2026-05-01", "kind": "labor_day"}]})
+            return json.loads(r.content[0].text)
+    assert run(go())["gross_pay"] == 210000

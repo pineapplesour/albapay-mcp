@@ -19,7 +19,8 @@ INSTRUCTIONS = """알바 급여 정산기: 한국 근로기준법·최저임금�
 최저임금 미달과 덜 받은 돈을 찾아 주며, 3.3%와 4대보험 공제를 비교하고, 카카오톡에 보낼 정중한 정산 요청 문안을 만든다.
 사용 순서 권장:
 1) 사용자가 말한 근무 내역(달력, 메모, 문장)을 날짜·시작·종료·휴게(분) JSON 배열로 바꾼다. 자정을 넘긴 근무는 종료 시각을 그대로 쓴다(예: 22:00~02:00).
-   주휴일·공휴일·근로자의날에 일한 근무는 is_holiday=true 로 표시한다. 연도가 없으면 사용자에게 확인한다.
+   정산 기간에 주휴일 근무·공휴일·근로자의날(5/1)이 있으면 calculate_pay 의 holidays 에 날짜와 kind 를 넣는다(일하지 않은 공휴일도).
+   원래 근무 요일과 1일 소정근로시간을 알면 scheduled_days, contract_daily_hours 도 넣는다. 연도가 없으면 사용자에게 확인한다.
 2) check_shifts 로 기록을 점검(겹침·휴게 부족)하고, 사업장 규모(상시 5명 이상/4명 이하)와 시급을 확인한다. 모르면 사용자에게 묻는다.
 3) calculate_pay 로 계산한다. 이미 받은 금액을 알면 already_paid 에 넣으면 차액과 원인(주휴수당 누락 등)을 알려 준다.
 4) 필요하면 compare_deductions(실수령액), write_pay_message(카톡 문안)를 이어 부른다.
@@ -34,8 +35,17 @@ class ShiftIn(BaseModel):
     end: str = Field(description="종료 시각 HH:MM. 시작보다 이르거나 같으면 다음날로 본다(예: 22:00~06:00)")
     break_minutes: int = Field(0, description="휴게시간(분). 시각을 모르면 이 값만 넣는다")
     breaks: Optional[list[dict]] = Field(None, description="휴게 시각을 알면 [{\"start\":\"20:00\",\"end\":\"20:30\"}] (이때 break_minutes 무시)")
-    is_holiday: bool = Field(False, description="주휴일·공휴일·근로자의날 등 휴일에 일한 근무면 true")
+    is_holiday: bool = Field(False, description="휴일에 일한 근무면 true(종류를 알면 calculate_pay 의 holidays 에 kind 와 함께 넣는 것이 더 정확)")
     note: str = Field("", description="메모(선택, 40자)")
+
+
+class HolidayIn(BaseModel):
+    date: str = Field(description="휴일 날짜 YYYY-MM-DD")
+    kind: Literal["weekly", "public", "labor_day"] = Field(description="weekly=주휴일, public=공휴일·대체공휴일·선거일, labor_day=근로자의날(노동절)")
+
+
+def _hol(h):
+    return [x.model_dump() if isinstance(x, BaseModel) else dict(x) for x in (h or [])]
 
 
 def _shifts(shifts: list[ShiftIn]) -> list[dict]:
@@ -91,17 +101,20 @@ def calculate_pay(
     final_settlement: Annotated[bool, Field(description="퇴사 정산이면 true. 마지막 주가 기간 안에 끝나지 않으면 그 주 주휴 없음")] = False,
     already_paid: Annotated[Optional[int], Field(description="이미 받은(지급한) 세전 금액. 넣으면 차액과 원인을 알려 줌")] = None,
     week_starts_on: Annotated[Literal["mon", "sun"], Field(description="주 시작 요일. 기본 월요일")] = "mon",
-    holiday_dates: Annotated[Optional[list[str]], Field(description="휴일(주휴일·공휴일·근로자의날) 날짜 목록. 그 날짜 0~24시에 한 근무만 휴일근로. is_holiday=true 인 근무의 시작 날짜도 휴일로 본다")] = None,
+    holiday_dates: Annotated[Optional[list[str]], Field(description="공휴일 날짜 목록(holidays 의 kind='public' 과 같음)")] = None,
+    holidays: Annotated[Optional[list[HolidayIn]], Field(description="정산 기간의 휴일 목록. kind: 'weekly'(주휴일), 'public'(공휴일·대체공휴일·선거일), 'labor_day'(근로자의날). 공휴일(5명 이상)·근로자의날(모든 사업장)은 유급휴일 수당을 계산")] = None,
+    scheduled_days: Annotated[Optional[list[str]], Field(description="원래 일하는 요일(예: ['mon','tue','wed','thu','fri']). 쉬는 공휴일·근로자의날이 근무 요일이면 유급휴일 수당 계산")] = None,
 ) -> dict:
     """근로기준법 기준으로 시급 근로자의 세전 급여를 계산한다: 기본급(실근로시간 x 시급), 주휴수당(주 15시간 이상·개근한 주,
     주휴시간 = 주 소정근로시간/40 x 8, 최대 8시간. 계약 시간을 모르고 주마다 시간이 다르면 기간 주 평균으로 판정),
     5명 이상 사업장의 연장(1일 8시간·1주 40시간 초과)·야간(22~06시)·휴일(휴일 날짜 0~24시 근무) 가산.
-    최저임금은 근무일의 연도별로 확인한다. 겹친 근무, 시작=종료 근무, 결근일과 근무 기록 충돌은 오류로 돌려준다.
+    공휴일(5명 이상)·근로자의날(모든 사업장)은 일했거나 원래 근무 요일이면 1일 소정근로시간분 유급휴일 수당을 따로 계산한다.
+    최저임금은 근무일의 연도별로 확인한다. 계약 시간보다 적게 일한 주, 휴일 표시 없는 일요일 근무는 경고한다. 겹친 근무, 시작=종료 근무, 결근일과 근무 기록 충돌은 오류로 돌려준다.
     항목별 금액과 계산식, 주별 주휴 판정 이유, 최저임금 미달 여부와 부족액, already_paid 와의 차액(주휴수당 누락 추정 포함),
     경고와 법 조문을 돌려준다. 같은 입력이면 항상 같은 결과가 나온다."""
     return _run(calc.calculate_pay, _shifts(shifts), hourly_wage, workplace_size, year, contract_weekly_hours,
                 contract_daily_hours, absent_dates, period_start, period_end, final_settlement, already_paid, week_starts_on,
-                holiday_dates)
+                holiday_dates, _hol(holidays), scheduled_days)
 
 
 @mcp.tool(annotations={"title": "주휴수당 빠른 계산", "readOnlyHint": True, "idempotentHint": True})
@@ -160,13 +173,16 @@ def write_pay_message(
     period_end: Annotated[Optional[str], Field(description="정산 마지막 날(선택)")] = None,
     final_settlement: Annotated[bool, Field(description="퇴사 정산이면 true")] = False,
     week_starts_on: Annotated[Literal["mon", "sun"], Field(description="주 시작 요일")] = "mon",
-    holiday_dates: Annotated[Optional[list[str]], Field(description="휴일 날짜 목록(선택)")] = None,
+    holiday_dates: Annotated[Optional[list[str]], Field(description="공휴일 날짜 목록(선택)")] = None,
+    holidays: Annotated[Optional[list[HolidayIn]], Field(description="정산 기간의 휴일 목록. kind: 'weekly'(주휴일), 'public'(공휴일·대체공휴일·선거일), 'labor_day'(근로자의날). 공휴일(5명 이상)·근로자의날(모든 사업장)은 유급휴일 수당을 계산")] = None,
+    scheduled_days: Annotated[Optional[list[str]], Field(description="원래 일하는 요일(예: ['mon','tue','wed','thu','fri']). 쉬는 공휴일·근로자의날이 근무 요일이면 유급휴일 수당 계산")] = None,
 ) -> dict:
     """calculate_pay 와 같은 인자로 같은 계산을 한 뒤(결과가 calculate_pay 와 항상 같다), 카카오톡에 그대로 붙여 넣을 수 있는 짧은 문안을 만든다.
     알바생용은 항목별 금액·차액과 함께 정중하게 확인을 부탁하는 말투, 사장님용은 급여 명세 형식이다. 문안의 숫자는 모두 계산 결과에서 온다."""
     def go():
         r = calc.calculate_pay(_shifts(shifts), hourly_wage, workplace_size, year, contract_weekly_hours, contract_daily_hours,
-                               absent_dates, period_start, period_end, final_settlement, already_paid, week_starts_on, holiday_dates)
+                               absent_dates, period_start, period_end, final_settlement, already_paid, week_starts_on, holiday_dates,
+                               _hol(holidays), scheduled_days)
         out = statement.render(r, audience, worker_name, workplace)
         out["calculation_summary"] = r["summary"]
         out["warnings"] = r["warnings"]

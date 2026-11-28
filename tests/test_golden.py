@@ -360,3 +360,75 @@ def test_under60_coverage():
     r = calc.compare_deductions(300000, 2026, 12, monthly_hours=40)
     assert r["four_insurances_employee_share"]["applicable"] is False
     assert "적용 제외" in r["summary"] and "실수령 300,000원" in r["summary"]
+
+
+# ---- r03 추가 ----
+LD = [{"date": "2026-05-01", "kind": "labor_day"}]
+
+
+# 47 근로자의날 9~18시(휴게 1h) 근무, 5명 이상, 시급 10,500, 1일 소정 8h: 근로 84,000 + 휴일가산 42,000 + 유급휴일 84,000 = 210,000
+def test_labor_day_5plus():
+    r = calc.calculate_pay([dict(date="2026-05-01", start="09:00", end="18:00", break_minutes=60)], 10500, "5plus",
+                           holidays=LD, contract_daily_hours=8)
+    assert r["gross_pay"] == 210000
+    assert item(r, "유급휴일") == 84000
+
+
+# 48 같은 근무, 4명 이하: 근로자의날 유급은 모든 사업장 -> 84,000 + 84,000 = 168,000
+def test_labor_day_under5():
+    r = calc.calculate_pay([dict(date="2026-05-01", start="09:00", end="18:00", break_minutes=60)], 10500, "under5",
+                           holidays=LD, contract_daily_hours=8)
+    assert r["gross_pay"] == 168000
+
+
+# 49 4명 이하 공휴일 근무: 유급휴일·가산 없음(제55조 제2항 미적용), 안내만
+def test_public_holiday_under5():
+    r = calc.calculate_pay([dict(date="2026-10-09", start="09:00", end="13:00")], 10500, "under5",
+                           holidays=[{"date": "2026-10-09", "kind": "public"}], contract_daily_hours=4)
+    assert r["gross_pay"] == 4 * 10500 and any("4명 이하" in n for n in r["notes"])
+
+
+# 50 5명 이상, 쉬는 공휴일이 원래 근무 요일(금)이면 유급 4시간
+def test_public_holiday_not_worked_scheduled():
+    sh = week(["2026-10-05", "2026-10-06", "2026-10-07", "2026-10-08"], "10:00", "14:00")  # 10/9(금) 한글날 휴무
+    r = calc.calculate_pay(sh, W, "5plus", holidays=[{"date": "2026-10-09", "kind": "public"}],
+                           scheduled_days=["mon", "tue", "wed", "thu", "fri"], contract_daily_hours=4, period_end="2026-10-11")
+    assert item(r, "유급휴일") == 4 * W
+    # 주휴: 계약 시간을 몰라 실근로 16h + 유급휴일 4h = 20h 기준 -> 4h
+    assert item(r, "주휴수당") == 4 * W
+
+
+# 51 계약 주 20시간인데 7시간만 일하고 결근 표시 없음 -> 확인 경고
+def test_contract_shortfall_warning():
+    r = calc.calculate_pay(week(["2026-11-23", "2026-11-24"], "13:00", "16:30"), 10500, "under5", contract_weekly_hours=20, period_end="2026-11-30")
+    assert any("결근이 있었는지" in w for w in r["warnings"])
+    assert "확인 필요" in r["weeks"][0]["weekly_allowance"]["reason"]
+
+
+# 52 5명 이상, 일요일 근무를 휴일 표시 없이 넣으면 주휴일 확인 경고
+def test_sunday_warning():
+    r = calc.calculate_pay([dict(date="2026-11-08", start="09:00", end="18:00", break_minutes=60)], W, "5plus")
+    assert any("일요일 근무" in w for w in r["warnings"])
+
+
+# 53 휴일 종류 없이 is_holiday 만 -> 주휴일로 계산하고 종류 확인 경고
+def test_unspecified_holiday_kind():
+    r = calc.calculate_pay([dict(date="2026-05-01", start="09:00", end="13:00", is_holiday=True)], W, "5plus")
+    assert any("종류를 몰라" in w for w in r["warnings"]) and "유급휴일" not in json.dumps(r["items"], ensure_ascii=False)
+
+
+# 54 최저임금 미달 필드는 미달인 연도의 값
+def test_min_wage_field_year():
+    sh = [dict(date="2026-12-31", start="10:00", end="14:00"), dict(date="2027-01-04", start="10:00", end="14:00")]
+    assert calc.calculate_pay(sh, 10500, "under5")["minimum_wage_check"]["minimum_wage"] == 10700
+
+
+# 55 휴게 경고는 4건 넘으면 한 줄로 묶음
+def test_break_warning_grouped():
+    r = calc.check_shifts(week(MON_FRI, "13:00", "17:00"))
+    assert sum("휴게" in w for w in r["warnings"]) == 1
+
+
+# 56 저소득·시간 미입력 공제 비교 안내
+def test_low_income_note():
+    assert "60시간" in calc.compare_deductions(30000, 2026)["coverage_note"]
