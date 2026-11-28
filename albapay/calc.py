@@ -231,6 +231,8 @@ def calculate_pay(shifts: list[dict], hourly_wage: int, workplace_size: str, yea
         raise InputError("hourly_wage(시급)는 숫자로 넣어 주세요(예: 10320).")
     if wage <= 0:
         raise InputError("hourly_wage(시급)는 0보다 커야 합니다.")
+    if wage > 1_000_000:
+        raise InputError("hourly_wage(시급)가 100만 원을 넘습니다. 월급이나 총액을 시급 칸에 넣지 않았는지 확인해 주세요.")
     if year:
         rules.min_wage(int(year))
     for s_ in ss:
@@ -284,6 +286,7 @@ def calculate_pay(shifts: list[dict], hourly_wage: int, workplace_size: str, yea
             if v is None:
                 raise InputError(f"scheduled_days 의 '{x}' 를 읽을 수 없습니다. 'mon'~'sun' 또는 '월'~'일'로 넣어 주세요.")
             sched.add(v)
+    sched_inferred = False
 
     def year_mw(y: int) -> int:
         return rules.min_wage(int(year) if year else y)
@@ -358,9 +361,27 @@ def calculate_pay(shifts: list[dict], hourly_wage: int, workplace_size: str, yea
     notes: list[str] = []
     lo_d = p0 or ss[0].day
     hi_d = p1 or ss[-1].day
+    if p1 is None:  # 기간 끝을 안 주면 마지막 근무 주에 선언된 휴일(예: 12/24 근무 후 12/25 공휴일)까지 본다
+        lw = week_start_of(ss[-1].day, wsd)
+        hi_d = max([hi_d] + [d for d in hol_kind if week_start_of(d, wsd) == lw])
     day_worked = {d: sum(x.worked for x in lst) for d, lst in by_day.items()}
     ph_rows = []
     ph_total = 0
+    if sched is None and any(k != "weekly" and lo_d <= d <= hi_d and d not in day_worked for d, k in hol_kind.items()):
+        # 근무 요일을 안 알려 주면 기록에서 추정: 근무가 있는 주의 절반 이상에서 일한 요일
+        wk_days: dict[date, set[int]] = defaultdict(set)
+        for d in day_worked:
+            wk_days[week_start_of(d, wsd)].add(d.weekday())
+        if len(wk_days) >= 2:
+            cnt = defaultdict(int)
+            for v in wk_days.values():
+                for x in v:
+                    cnt[x] += 1
+            guess = {x for x, c in cnt.items() if c * 2 >= len(wk_days)}
+            if guess:
+                sched, sched_inferred = guess, True
+                notes.append("원래 근무 요일을 근무 기록에서 " + "·".join(WEEKDAY_KO[x] for x in sorted(guess))
+                             + "요일로 추정해 쉬는 공휴일·근로자의날 유급휴일을 판정했습니다. 다르면 scheduled_days 를 넣어 주세요.")
     for d, k in sorted(hol_kind.items()):
         if k == "weekly" or not (lo_d <= d <= hi_d):
             continue
@@ -529,6 +550,10 @@ def calculate_pay(shifts: list[dict], hourly_wage: int, workplace_size: str, yea
     }
     if ph_rows:
         result["paid_holidays"] = ph_rows
+        result["paid_holiday_basis"] = ("시급제(일급제) 근로자는 유급휴일 임금이 시급에 들어 있지 않아, 유급휴일에는 1일 소정근로시간분을 따로 받습니다. "
+                                        "그날 일했다면 근로 임금(기본급에 포함)과 5명 이상 사업장의 휴일근로 가산 50%가 더해집니다"
+                                        "(근로자의날 제정에 관한 법률, 근로기준법 제55·56조, 고용노동부 근로자의날 안내: 시급제 근로자가 근로자의날 일하면 통상임금의 250%, 4명 이하 200%). "
+                                        "월급제는 월급에 유급휴일분이 들어 있어 이 항목 대신 일한 임금·가산만 더합니다.")
     # 최저임금: 근무일의 연도별로 확인(year 를 넣으면 그 연도로 통일)
     short = D(0)
     bad = []
@@ -566,7 +591,7 @@ def calculate_pay(shifts: list[dict], hourly_wage: int, workplace_size: str, yea
         if diff > 0:
             from itertools import combinations
             parts = [(k, int(v)) for k, v in (("주휴수당", amt["wa"]), ("연장 가산", amt["ot"]), ("야간 가산", amt["night"]),
-                                               ("휴일 가산", amt["hol"])) if int(v) > 0]
+                                               ("휴일 가산", amt["hol"]), ("유급휴일 수당", amt["ph"])) if int(v) > 0]
             tol = max(100, diff // 200)
             best = None
             for n in range(1, len(parts) + 1):
@@ -581,9 +606,14 @@ def calculate_pay(shifts: list[dict], hourly_wage: int, workplace_size: str, yea
                 result["paid_check"]["likely_missing"] = [k for k, _ in best[1]]
                 result["paid_check"]["likely_cause"] = f"차액이 {names} 합계와 같습니다. 이 항목이 빠졌을 가능성이 큽니다."
             elif abs(paid - int(amt["base"])) <= tol:
-                result["paid_check"]["likely_cause"] = "받은 금액이 기본급(근로시간 x 시급)과 거의 같습니다. 주휴수당·가산수당이 빠졌을 수 있습니다."
-    if not big:
-        pass
+                result["paid_check"]["likely_cause"] = "받은 금액이 기본급(근로시간 x 시급)과 거의 같습니다. 주휴수당·유급휴일 수당·가산수당이 빠졌을 수 있습니다."
+        if not result["minimum_wage_check"]["ok"]:
+            sh = result["minimum_wage_check"]["shortfall"]
+            pc = result["paid_check"]
+            pc["minimum_wage_shortfall"] = sh
+            pc["total_underpaid"] = max(diff, 0) + sh
+            pc["message"] += (f" 시급이 최저임금보다 낮아 최저임금 부족액 {fmt_won(sh)}도 받아야 합니다. "
+                              f"합하면 덜 받은 돈은 {fmt_won(pc['total_underpaid'])}입니다(위 계산액은 약속한 시급 기준).")
     if p0 is None and p1 is None:
         last = ss[-1].day
         we = week_start_of(last, wsd) + timedelta(days=6)
@@ -598,8 +628,11 @@ def calculate_pay(shifts: list[dict], hourly_wage: int, workplace_size: str, yea
             notes.append("정산 기간에 공휴일·근로자의날이 있었다면 holidays 로 알려 주세요. 5명 이상 사업장은 쉬는 공휴일도 원래 근무일이면 유급입니다.")
     s = [f"{result['period']['from']}~{result['period']['to']} 총 {fmt_min(tot['worked'])} 근무, 계산 급여 {fmt_won(gross)}"]
     s.append(f"(기본급 {fmt_won(int(amt['base']))} + 주휴수당 {fmt_won(int(amt['wa']))}"
+             + (f" + 유급휴일 수당 {fmt_won(int(amt['ph']))}" if ph_rows else "")
              + (f" + 가산 {fmt_won(int(amt['ot'] + amt['night'] + amt['hol']))}" if big else "") + ")")
-    if "paid_check" in result and result["paid_check"]["difference"] > 0:
+    if "paid_check" in result and result["paid_check"].get("total_underpaid", 0) > result["paid_check"]["difference"]:
+        s.append(f"최저임금 미달분까지 덜 받은 돈 {fmt_won(result['paid_check']['total_underpaid'])}")
+    elif "paid_check" in result and result["paid_check"]["difference"] > 0:
         s.append(f"지급액보다 {fmt_won(result['paid_check']['difference'])} 많음")
         if result["paid_check"].get("likely_missing"):
             s.append("(" + ", ".join(result["paid_check"]["likely_missing"]) + " 누락 추정)")
@@ -751,7 +784,15 @@ def compare_deductions(gross_monthly_pay: int, year: int, month: int = 12, month
         res["four_insurances_employee_share"]["employment_note"] = r["employment_note"]
     if pbase != (g // 1000) * 1000:
         res["four_insurances_employee_share"]["pension_note"] = f"국민연금 기준소득월액 하한 {fmt_won(lo)}·상한 {fmt_won(hi)}을 적용했습니다."
-    if (monthly_hours is None or monthly_hours == "") and g < lo:
+    mw_y = rules.MINIMUM_WAGE.get(yr, {}).get("hourly")
+    if (monthly_hours is None or monthly_hours == "") and mw_y and g < 60 * mw_y:
+        res["four_insurances_employee_share"]["applicable"] = False
+        res["four_insurances_employee_share"]["net_if_not_applicable"] = g
+        res["coverage_note"] = (f"월 급여 {fmt_won(g)}은 최저임금으로 60시간 일한 금액({fmt_won(60 * mw_y)})보다 적어 월 60시간 미만 근로로 보입니다. "
+                                "원칙적으로 국민연금·건강보험·고용보험 적용 제외(공제 0원)이고 위 4대보험 금액은 가입할 때의 참고값입니다. 실제 시간을 monthly_hours 로 넣으면 다시 판정합니다.")
+        res["summary"] = (f"세전 {fmt_won(g)} 기준 3.3% 공제는 {fmt_won(a_total)}(실수령 {fmt_won(g - a_total)})입니다. "
+                          f"월 60시간 미만으로 보여 4대보험은 원칙적으로 적용 제외(공제 0원)입니다.")
+    elif (monthly_hours is None or monthly_hours == "") and g < lo:
         res["coverage_note"] = (f"월 급여가 국민연금 기준소득월액 하한({fmt_won(lo)})보다 적어 단시간 근로일 가능성이 큽니다. "
                                 "월 60시간 미만이면 4대보험은 원칙적으로 적용 제외(공제 0원)이니 monthly_hours 를 넣어 확인하세요.")
     if monthly_hours is not None and monthly_hours != "":
@@ -785,11 +826,14 @@ def check_shifts(shifts: list[dict], week_starts_on: str = "mon") -> dict:
     wk = [{"week": f"{w}~{w + timedelta(days=6)}", "worked": fmt_min(m), "worked_hours": hours(m),
            "weekly_allowance_threshold": "주 15시간 이상" if m >= 900 else "주 15시간 미만"} for w, m in sorted(weeks.items())]
     total = sum(s.worked for s in ss)
+    sw = shift_warnings(ss)
+    overl = [w for w in sw if w.startswith("근무 시간이 겹칩니다")]
     res = {
-        "ok": True, "count": len(ss), "total_worked": fmt_min(total), "total_hours": hours(total),
+        "ok": not overl, "count": len(ss), "total_worked": fmt_min(total), "total_hours": hours(total),
         "total_night_hours": hours(sum(s.night for s in ss)),
-        "shifts": rows[:62], "weeks": wk, "warnings": shift_warnings(ss)[:30],
-        "next_step": "이 기록으로 calculate_pay 를 부르면 주휴수당·가산수당까지 계산합니다.",
+        "shifts": rows[:62], "weeks": wk, "warnings": sw[:30],
+        "next_step": ("겹친 근무를 고쳐야 calculate_pay 로 계산할 수 있습니다." if overl else
+                      "이 기록으로 calculate_pay 를 부르면 주휴수당·가산수당까지 계산합니다."),
     }
     if len(rows) > 62:
         res["shifts_note"] = f"근무 {len(rows)}건 중 앞 62건만 표시했습니다(주별 합계는 전체 기준)."

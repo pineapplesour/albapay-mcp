@@ -432,3 +432,58 @@ def test_break_warning_grouped():
 # 56 저소득·시간 미입력 공제 비교 안내
 def test_low_income_note():
     assert "60시간" in calc.compare_deductions(30000, 2026)["coverage_note"]
+
+
+# 57 요약 문장의 항목 합 = 총액 (근로자의날 시나리오5: 420,000 + 84,000 + 84,000 + 42,000 = 630,000)
+def test_summary_sum_matches_total():
+    sh = week(["2026-04-27", "2026-04-28", "2026-04-29", "2026-04-30", "2026-05-01"], "09:00", "18:00", 60)
+    r = calc.calculate_pay(sh, 10500, "5plus", contract_daily_hours=8, contract_weekly_hours=40,
+                           holidays=[{"date": "2026-05-01", "kind": "labor_day"}], already_paid=420000)
+    assert r["gross_pay"] == 630000
+    assert "유급휴일 수당 84,000원" in r["summary"] and "가산 42,000원" in r["summary"]
+    assert "유급휴일" in r["paid_check"]["likely_cause"]
+
+
+# 58 최저임금 미달이면 받은 돈과의 차액에 부족액을 더해 안내
+# 4명 이하, 시급 9,500, 11/2~27 평일 09~14시 휴게 30분(4.5h x 20일 = 90h), 주휴 4.5h x 4주 = 18h
+# 계산액 108h x 9,500 = 1,026,000, 차액 126,000, 부족액 (10,320 - 9,500) x 108 = 88,560, 합 214,560
+def test_min_wage_shortfall_in_paid_check():
+    import datetime as dt
+    days = [dt.date(2026, 11, d).isoformat() for d in range(2, 28) if dt.date(2026, 11, d).weekday() < 5]
+    r = calc.calculate_pay(week(days, "09:00", "14:00", 30), 9500, "under5", already_paid=900000)
+    pc = r["paid_check"]
+    assert (r["gross_pay"], pc["difference"], pc["minimum_wage_shortfall"], pc["total_underpaid"]) == (1026000, 126000, 88560, 214560)
+    from albapay import statement
+    assert "214,560원" in statement.render(r)["text"]
+
+
+# 59 근무 요일을 안 알려 줘도 기록(2주 월~금)으로 추정해 쉬는 공휴일(12/25 금) 유급휴일 8h x 10,320 = 82,560, 결근 확인 경고 없음
+def test_infer_scheduled_days():
+    days = ["2026-12-14", "2026-12-15", "2026-12-16", "2026-12-17", "2026-12-18",
+            "2026-12-21", "2026-12-22", "2026-12-23", "2026-12-24"]
+    r = calc.calculate_pay(week(days, "09:00", "18:00", 60), W, "5plus", contract_weekly_hours=40, contract_daily_hours=8,
+                           holidays=[{"date": "2026-12-25", "kind": "public"}])
+    assert item(r, "유급휴일") == 82560
+    assert not any("결근이 있었는지" in w for w in r["warnings"])
+    assert any("추정" in n for n in r["notes"])
+
+
+# 60 check_shifts 도 겹친 근무는 ok=false
+def test_check_shifts_overlap_not_ok():
+    r = calc.check_shifts([dict(date="2026-11-08", start="22:00", end="06:00"), dict(date="2026-11-09", start="05:00", end="09:00")])
+    assert r["ok"] is False
+
+
+# 61 비현실적 시급, 알 수 없는 사업장 규모는 한국어 오류
+def test_input_guards():
+    sh = [dict(date="2026-11-09", start="09:00", end="13:00")]
+    with pytest.raises(InputError, match="100만"):
+        calc.calculate_pay(sh, 1_000_000_000_000, "5plus")
+    with pytest.raises(InputError, match="workplace_size"):
+        calc.calculate_pay(sh, W, "다섯명")
+
+
+# 62 월 3만 원(시간 미입력)은 60시간 미만으로 보아 4대보험 적용 제외
+def test_tiny_pay_not_applicable():
+    r = calc.compare_deductions(30000, 2026)
+    assert r["four_insurances_employee_share"]["applicable"] is False

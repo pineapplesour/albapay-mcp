@@ -32,7 +32,11 @@ def render(result: dict, audience: str = "worker_request", worker_name: str = ""
         head = f"사장님 안녕하세요{', ' + name + '입니다' if name else ''}. {period} 급여를 근무 기록으로 다시 계산해 보았습니다."
         body = [head, f"근무 {result['hours']['worked']:g}시간 / 시급 {fmt_won(result['conditions']['hourly_wage'])}", *lines_items,
                 f"계산 합계(세전): {fmt_won(result['gross_pay'])}"]
-        if pc and pc["difference"] > 0:
+        if pc and pc.get("total_underpaid", 0) > max(pc["difference"], 0):
+            body.append(f"받은 금액 {fmt_won(pc['already_paid'])}과 계산 합계의 차이 {fmt_won(max(pc['difference'], 0))}에 "
+                        f"최저임금 부족액 {fmt_won(pc['minimum_wage_shortfall'])}을 더하면 {fmt_won(pc['total_underpaid'])}입니다.")
+            body.append("혹시 제가 잘못 계산한 부분이 있으면 알려 주시고, 맞다면 다음 급여 때 함께 정산해 주실 수 있을까요? 감사합니다.")
+        elif pc and pc["difference"] > 0:
             body.append(f"받은 금액 {fmt_won(pc['already_paid'])}과 {fmt_won(pc['difference'])} 차이가 있습니다.")
             if pc.get("likely_missing"):
                 body.append(f"{', '.join(pc['likely_missing'])} 부분이 빠진 것 같습니다.")
@@ -46,4 +50,5 @@ def render(result: dict, audience: str = "worker_request", worker_name: str = ""
     body.append("(계산: 알바 급여 정산기, 근로기준법 기준 참고용)")
     text = "\n".join(body)
     return {"audience": a, "text": text, "chars": len(text), "gross_pay": result["gross_pay"],
-            "difference": pc["difference"] if pc else None}
+            "difference": pc["difference"] if pc else None,
+            **({"total_underpaid": pc["total_underpaid"]} if pc and "total_underpaid" in pc else {})}

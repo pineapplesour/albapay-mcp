@@ -130,3 +130,12 @@ def test_labor_day_via_http(url):
                                                     "holidays": [{"date": "2026-05-01", "kind": "labor_day"}]})
             return json.loads(r.content[0].text)
     assert run(go())["gross_pay"] == 210000
+
+
+def test_size_error_korean_via_http(url):
+    async def go():
+        async with Client(url) as c:
+            return await c.call_tool("calculate_pay", {"shifts": [{"date": "2026-11-09", "start": "09:00", "end": "13:00"}],
+                                                       "hourly_wage": 10320, "workplace_size": "다섯명"}, raise_on_error=False)
+    r = run(go())
+    assert r.is_error and "workplace_size" in r.content[0].text and "under5" in r.content[0].text and "Input should" not in r.content[0].text

@@ -73,7 +73,7 @@ def _run(fn, *a, **kw):
         raise ToolError(f"입력 값을 확인해 주세요: {e}")
 
 
-Size = Literal["under5", "5plus"]
+Size = str  # under5 / 5plus (한국어 표기도 받아 calc._size 에서 한국어 오류로 안내)
 
 
 @mcp.tool(annotations={"title": "근무 기록 점검", "readOnlyHint": True, "idempotentHint": True})
@@ -91,7 +91,7 @@ def check_shifts(
 def calculate_pay(
     shifts: Annotated[list[ShiftIn], Field(description="정산할 근무 기록. 월 정산에서 첫 주가 앞 달에 걸치면 앞 달 근무도 넣고 period_start 를 지정")],
     hourly_wage: Annotated[int, Field(description="시급(원)")],
-    workplace_size: Annotated[Size, Field(description="상시 근로자 수: 'under5'(4명 이하) 또는 '5plus'(5명 이상). 5명 이상만 연장·야간·휴일 50% 가산")],
+    workplace_size: Annotated[Size, Field(json_schema_extra={"enum": ["under5", "5plus"]}, description="상시 근로자 수: 'under5'(4명 이하) 또는 '5plus'(5명 이상). 5명 이상만 연장·야간·휴일 50% 가산")],
     year: Annotated[Optional[int], Field(description="최저임금 적용 연도(2025~2027). 비우면 첫 근무 날짜의 연도")] = None,
     contract_weekly_hours: Annotated[Optional[float], Field(description="근로계약서의 주 소정근로시간. 알면 주휴 계산에 이 값을 쓰고, 모르면 각 주의 실제 근로시간(최대 40)을 쓴다")] = None,
     contract_daily_hours: Annotated[Optional[float], Field(description="1일 소정근로시간(단시간근로자, 5명 이상 사업장이면 초과분 50% 가산)")] = None,
@@ -109,7 +109,7 @@ def calculate_pay(
     주휴시간 = 주 소정근로시간/40 x 8, 최대 8시간. 계약 시간을 모르고 주마다 시간이 다르면 기간 주 평균으로 판정),
     5명 이상 사업장의 연장(1일 8시간·1주 40시간 초과)·야간(22~06시)·휴일(휴일 날짜 0~24시 근무) 가산.
     공휴일(5명 이상)·근로자의날(모든 사업장)은 일했거나 원래 근무 요일이면 1일 소정근로시간분 유급휴일 수당을 따로 계산한다.
-    최저임금은 근무일의 연도별로 확인한다. 계약 시간보다 적게 일한 주, 휴일 표시 없는 일요일 근무는 경고한다. 겹친 근무, 시작=종료 근무, 결근일과 근무 기록 충돌은 오류로 돌려준다.
+    최저임금은 근무일의 연도별로 확인하고, 미달이면 paid_check.total_underpaid 에 차액과 최저임금 부족액을 합산한다. 계약 시간보다 적게 일한 주, 휴일 표시 없는 일요일 근무는 경고한다. 겹친 근무, 시작=종료 근무, 결근일과 근무 기록 충돌은 오류로 돌려준다.
     항목별 금액과 계산식, 주별 주휴 판정 이유, 최저임금 미달 여부와 부족액, already_paid 와의 차액(주휴수당 누락 추정 포함),
     경고와 법 조문을 돌려준다. 같은 입력이면 항상 같은 결과가 나온다."""
     return _run(calc.calculate_pay, _shifts(shifts), hourly_wage, workplace_size, year, contract_weekly_hours,
@@ -160,7 +160,7 @@ def compare_deductions(
 def write_pay_message(
     shifts: Annotated[list[ShiftIn], Field(description="calculate_pay 와 같은 근무 기록")],
     hourly_wage: Annotated[int, Field(description="시급(원)")],
-    workplace_size: Annotated[Size, Field(description="'under5' 또는 '5plus'")],
+    workplace_size: Annotated[Size, Field(json_schema_extra={"enum": ["under5", "5plus"]}, description="'under5' 또는 '5plus'")],
     audience: Annotated[Literal["worker_request", "employer_statement"], Field(description="worker_request: 알바생이 사장님께 보내는 정중한 정산 확인 요청 / employer_statement: 사장님이 알바생에게 보내는 급여 명세")] = "worker_request",
     already_paid: Annotated[Optional[int], Field(description="이미 받은(지급한) 금액")] = None,
     worker_name: Annotated[str, Field(description="이름(선택, 10자). 실명 대신 호칭도 가능")] = "",
