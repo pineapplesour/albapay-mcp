@@ -1,0 +1,5 @@
+fastmcp==2.14.7
+mcp==1.27.0
+pydantic==2.12.5
+starlette==0.52.1
+uvicorn==0.41.0
