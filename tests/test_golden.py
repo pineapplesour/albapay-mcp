@@ -585,3 +585,36 @@ def test_known_holiday_warning():
     assert w and "2026-10-05" in w[0] and "2026-10-09" in w[0]
     r2 = calc.calculate_pay(sh, W, "under5", period_start="2026-10-05", period_end="2026-10-11")
     assert not any("holidays 에 없습니다" in x for x in r2["warnings"])
+
+
+# 75 10월 월 정산(10/1 목 시작), 월~목 10~14시(4h), 5명 이상, 시급 10,500, 10/5·10/9 공휴일
+# 패턴 주 4일 x 4h = 16h -> 주휴 3.2h. 10/5·10/12·10/19 주 = 3 x 33,600 = 100,800. 10/5(월) 유급휴일 4h = 42,000.
+# 첫 주(9/28~)는 앞 기록이 없어 판정 보류(경고), 10/26 주는 10/31 밖으로 이월
+def test_month_starting_midweek():
+    import datetime as dt
+    days = [dt.date(2026, 10, d) for d in range(1, 32)]
+    days = [d.isoformat() for d in days if d.weekday() < 4 and d.isoformat() != "2026-10-05"]
+    r = calc.calculate_pay(week(days, "10:00", "14:00"), 10500, "5plus", period_start="2026-10-01", period_end="2026-10-31",
+                           holidays=[{"date": "2026-10-05", "kind": "public"}, {"date": "2026-10-09", "kind": "public"}])
+    assert item(r, "주휴수당") == 100800 and item(r, "유급휴일") == 42000
+    assert [w["weekly_allowance"]["status"] for w in r["weeks"]] == ["not_eligible", "paid", "paid", "paid", "carried_over"]
+
+
+# 76 12월 평일 8h, 12/25 휴무(표시 안 함), 계약 모름 -> 패턴 주 40h -> 4주 x 8h 주휴 = 32 x 10,320 = 330,240, 12/25 누락 경고
+def test_december_pattern_and_missing_holiday():
+    import datetime as dt
+    days = [dt.date(2026, 12, d) for d in range(1, 32)]
+    days = [d.isoformat() for d in days if d.weekday() < 5 and d.day != 25]
+    r = calc.calculate_pay(week(days, "09:00", "18:00", 60), W, "5plus", period_start="2026-12-01", period_end="2026-12-31")
+    assert item(r, "주휴수당") == 32 * W
+    assert any("2026-12-25" in w for w in r["warnings"])
+
+
+# 77 2027년 2~3월 평일 3h(설 연휴 2/8·2/9, 3/1 휴무) -> 패턴 주 15h -> 가운데 주는 모두 주휴 3h
+def test_2027_short_weeks_not_ultra_short():
+    import datetime as dt
+    off = {"2027-02-08", "2027-02-09", "2027-03-01"}
+    days = [dt.date(2027, 2, 1) + dt.timedelta(days=i) for i in range(56)]
+    days = [d.isoformat() for d in days if d.weekday() < 5 and d.isoformat() not in off]
+    r = calc.calculate_pay(week(days, "10:00", "13:00"), 10700, "5plus", period_start="2027-02-01", period_end="2027-03-28")
+    assert all(w["weekly_allowance"]["hours"] == 3 for w in r["weeks"])

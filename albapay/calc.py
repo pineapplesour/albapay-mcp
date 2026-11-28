@@ -60,6 +60,8 @@ def parse_hm(s: str, what: str) -> int:
         t = t + ":00" if len(t) <= 2 else t[:-2] + ":" + t[-2:]
     try:
         h, m = t.split(":")
+        if len(m) != 2:
+            raise ValueError
         h, m = int(h), int(m)
     except Exception:
         raise InputError(f"{what} '{s}' 를 읽을 수 없습니다. 'HH:MM' 24시간 형식으로 넣어 주세요(예: 18:30).")
@@ -282,14 +284,67 @@ def calculate_pay(shifts: list[dict], hourly_wage: int, workplace_size: str, yea
     wk_tot: dict[date, int] = defaultdict(int)
     for s_ in ss:
         wk_tot[week_start_of(s_.day, wsd)] += s_.worked
+    # 근무 패턴 추정: 계약 시간을 모를 때 1일 근로시간이 일정하면(10분 이내) '주 근무 요일 수 x 1일 시간'을 주 소정근로시간으로 본다.
+    # (공휴일이 낀 주나 기간 앞뒤로 잘린 주 때문에 주 평균이 낮아져 모든 주의 주휴가 줄거나 없어지는 것을 막는다)
+    plain_min: dict[date, int] = defaultdict(int)
+    for s_ in ss:
+        if s_.day in hol_kind:
+            continue
+        plain_min[s_.day] += s_.worked
+    wk_wds: dict[date, set] = defaultdict(set)
+    for d_ in plain_min:
+        wk_wds[week_start_of(d_, wsd)].add(d_.weekday())
+    est_week, est_note, pattern = None, "", None
+    if cw is None and len(plain_min) >= 4:
+        dv = sorted(plain_min.values())
+        if dv[-1] - dv[0] <= 10:
+            daily = dv[len(dv) // 2]
+            inner = [w for w in wk_wds if w not in (min(wk_wds), max(wk_wds))] or list(wk_wds)
+            cnt: dict[int, int] = defaultdict(int)
+            for w in inner:
+                for x in wk_wds[w]:
+                    cnt[x] += 1
+            pattern = {x for x, c in cnt.items() if c * 2 >= len(inner)}
+            if scheduled_days:
+                pattern = {DAY_MAP[str(x).strip().lower()] for x in scheduled_days if str(x).strip().lower() in DAY_MAP}
+            elif len(wk_wds) < 2:
+                pattern = None
+            else:
+                # 가운데 주들의 근무 요일이 패턴과 같아야 한다(빠진 요일은 공휴일·결근으로 설명될 때만 허용)
+                for w in inner:
+                    for x in pattern - wk_wds[w]:
+                        dd = w + timedelta(days=(x - w.weekday()) % 7)
+                        if not (dd in hol_kind or dd in absents or dd.isoformat() in rules.KNOWN_HOLIDAYS):
+                            pattern = None
+                            break
+                    if pattern is None or wk_wds[w] - pattern:
+                        pattern = None
+                        break
+            if pattern:
+                est_week = min(len(pattern) * daily, 2400)
+                est_note = (f"근무 패턴(주 {len(pattern)}일 {'·'.join(WEEKDAY_KO[x] for x in sorted(pattern, key=lambda x: (x - wsd) % 7))}, "
+                            f"1일 {fmt_min(daily)})으로 추정한 주 소정근로시간")
+    first_w = week_start_of(ss[0].day, wsd)
+    last_w = max(wk_tot)
+    head_partial = False
+    if len(wk_tot) >= 2:
+        if p0 and first_w < p0 and not any(s_.day < p0 for s_ in ss):
+            head_partial = True   # 기간이 주 중간에 시작하고 앞 달 기록이 없음
+        elif p0 is None and pattern and any((x - wsd) % 7 < (ss[0].day.weekday() - wsd) % 7 for x in pattern):
+            head_partial = True   # 기록이 패턴상 근무 요일보다 늦게 시작
+    tail_cut = len(wk_tot) >= 2 and ((p1 is None and ss[-1].day < last_w + timedelta(days=6)) or (p1 and last_w + timedelta(days=6) > p1))
+    core_tot = [v for w, v in wk_tot.items() if not (head_partial and w == first_w) and not (tail_cut and w == last_w)] or list(wk_tot.values())
     ultra_short = False
     if cw is not None:
         ultra_short = cw < 15
+    elif est_week is not None:
+        ultra_short = est_week < 900
     elif len(wk_tot) >= 2:
-        ultra_short = sum(wk_tot.values()) / len(wk_tot) < 900
+        ultra_short = sum(core_tot) / len(core_tot) < 900
     ultra_note = None
     if ultra_short and hol_kind:
-        why = f"계약 주 {cw:g}시간" if cw is not None else f"기록상 주 평균 {fmt_min(int(sum(wk_tot.values()) / len(wk_tot)))}"
+        why = (f"계약 주 {cw:g}시간" if cw is not None else
+               (f"{est_note} {fmt_min(int(est_week))}" if est_week is not None else f"기록상 주 평균 {fmt_min(int(sum(core_tot) / len(core_tot)))}"))
         ultra_note = (f"{why}으로 주 15시간 미만(초단시간)이라 근로기준법 제55조(휴일)가 적용되지 않습니다(제18조 제3항). "
                       f"휴일({', '.join(d.isoformat() for d in sorted(hol_kind))})의 유급휴일 수당과 휴일근로 가산 없이 일한 시간만 계산했습니다.")
         hol_kind = {}
@@ -454,6 +509,8 @@ def calculate_pay(shifts: list[dict], hourly_wage: int, workplace_size: str, yea
         we_ = wk + timedelta(days=6)
         if tail_open and wk == last_wk:
             return False
+        if head_partial and wk == first_w:
+            return False
         if any(wk <= a_ <= we_ for a_ in absents):
             return False
         return not (p1 and we_ > p1)
@@ -476,9 +533,16 @@ def calculate_pay(shifts: list[dict], hourly_wage: int, workplace_size: str, yea
             yb[W["last_day"].year]["ot"] += ot_weekly_paid
         if cw is not None:
             basis, basis_note = min(cw * 60, 2400), "계약 주 소정근로시간"
+        elif head_partial and wk == first_w:
+            basis = min(W["nonhol"] + W["hol_sched"], 2400)
+            basis_note = "이 주 기록된 근로시간(주 앞부분 기록이 없어 주 평균에서 뺌)"
+            if est_week is not None and basis >= 900:
+                basis, basis_note = est_week, est_note + "(이 주 앞부분 출근 여부는 확인 필요)"
         elif tail_open and wk == last_wk:
             basis = min(W["nonhol"] + W["hol_sched"], 2400)
             basis_note = "이 주 근로시간(기록이 주 중간에 끝나 주 평균에서 뺌)"
+        elif est_week is not None:
+            basis, basis_note = est_week, est_note
         elif varying and avg_all is not None:
             basis = min(avg_all, 2400)
             basis_note = f"정산 기간 주 평균 근로시간({len(vals)}주 평균, 주마다 시간이 달라 제18조 제3항의 4주 평균 취지로 적용, 계약 소정근로시간을 알면 그 값을 넣으세요)"
@@ -498,6 +562,11 @@ def calculate_pay(shifts: list[dict], hourly_wage: int, workplace_size: str, yea
         elif tail_open and wk == last_wk and cw is None and basis < 900:
             wa_status, wa_reason = "carried_over", (f"기록이 {ss[-1].day}에 끝나 이 주({wk}~{we}) 근무가 더 있을 수 있어 주휴를 판정하지 않았습니다. "
                                                     "정산 기간이 여기서 끝나면 period_end 를, 퇴사면 final_settlement 를 넣어 주세요.")
+        elif head_partial and wk == first_w and cw is None and basis < 900:
+            wa_status = "not_eligible"
+            wa_reason = (f"확인 필요: {wk}~{we} 주는 {ss[0].day} 이전 근무 기록이 없어 기록된 {fmt_min(int(basis))}만 보았습니다. "
+                         "앞 달(이전) 근무를 함께 넣고 period_start 를 지정하면 이 주 주휴를 다시 판정합니다.")
+            warnings.append(f"{wk}~{we} 주는 앞부분 근무 기록이 없어 주휴를 판정하지 못했습니다. 이전 근무를 넣어 다시 계산해 주세요.")
         elif basis < 900:
             wa_status = "not_eligible"
             wa_reason = f"{basis_note} {fmt_min(int(basis))}이 15시간 미만이라 주휴수당이 없습니다(근로기준법 제18조 제3항)."
@@ -667,7 +736,7 @@ def calculate_pay(shifts: list[dict], hourly_wage: int, workplace_size: str, yea
     if p0 is None and p1 is None:
         last = ss[-1].day
         we = week_start_of(last, wsd) + timedelta(days=6)
-        if last < we:
+        if last < we and week_rows and week_rows[-1]["weekly_allowance"]["status"] != "paid":
             warnings.append(f"마지막 주는 {last}에 기록이 끝납니다. 월 단위 정산이라면 period_end 를 넣으면 주휴를 다음 정산으로 넘깁니다.")
     if big:
         rest_wd = (wsd - 1) % 7
@@ -677,7 +746,7 @@ def calculate_pay(shifts: list[dict], hourly_wage: int, workplace_size: str, yea
         if not any(k != "weekly" for k in hol_kind.values()) and not all(y in rules.KNOWN_HOLIDAY_YEARS for y in range(lo_d.year, hi_d.year + 1)):
             notes.append("정산 기간에 공휴일·근로자의날이 있었다면 holidays 로 알려 주세요. 5명 이상 사업장은 쉬는 공휴일도 원래 근무일이면 유급입니다.")
     # 알려진 공휴일 표로 빠진 휴일 경고(자동 반영은 하지 않음: 사업장마다 쉬었는지·근무일인지가 다름)
-    if not ultra_short:
+    if True:
         cur = lo_d
         missing = []
         while cur <= hi_d:
@@ -687,6 +756,8 @@ def calculate_pay(shifts: list[dict], hourly_wage: int, workplace_size: str, yea
             cur += timedelta(days=1)
         if missing:
             warnings.append("정산 기간에 공휴일이 있는데 holidays 에 없습니다: " + ", ".join(missing[:8])
+                            + (f" 외 {len(missing) - 8}일" if len(missing) > 8 else "")
+                            + (" (초단시간이면 유급휴일·휴일 가산은 해당 없음)" if ultra_short else "")
                             + ". 쉬었거나 일했다면 holidays 에 넣어 다시 계산해 주세요(원래 근무일이면 유급휴일 수당, 일했으면 휴일 가산이 붙을 수 있음).")
     s = [f"{result['period']['from']}~{result['period']['to']} 총 {fmt_min(tot['worked'])} 근무, 계산 급여 {fmt_won(gross)}"]
     s.append(f"(기본급 {fmt_won(int(amt['base']))} + 주휴수당 {fmt_won(int(amt['wa']))}"
