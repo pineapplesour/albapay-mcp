@@ -139,3 +139,16 @@ def test_size_error_korean_via_http(url):
                                                        "hourly_wage": 10320, "workplace_size": "다섯명"}, raise_on_error=False)
     r = run(go())
     assert r.is_error and "workplace_size" in r.content[0].text and "under5" in r.content[0].text and "Input should" not in r.content[0].text
+
+
+def test_validation_error_korean_and_overpaid_via_http(url):
+    async def go():
+        async with Client(url) as c:
+            bad = await c.call_tool("calculate_pay", {"shifts": [{"date": "2026-11-02", "start": "09:00", "end": "13:00"}],
+                                                      "hourly_wage": "만원", "workplace_size": "5plus"}, raise_on_error=False)
+            over = await c.call_tool("write_pay_message", {"shifts": [{"date": "2026-11-02", "start": "09:00", "end": "13:00", "break_minutes": 30}],
+                                                           "hourly_wage": 10500, "workplace_size": "5plus", "already_paid": 40000}, raise_on_error=False)
+            return bad, over
+    bad, over = run(go())
+    assert bad.is_error and "시급" in bad.content[0].text and "Input should" not in bad.content[0].text
+    assert not over.is_error and "많습니다" in json.loads(over.content[0].text)["text"]

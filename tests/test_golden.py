@@ -324,7 +324,7 @@ def test_varying_weeks_average():
         d0 = date.fromisoformat(mon)
         return [dict(date=(d0 + timedelta(days=i)).isoformat(), start="10:00", end="15:00") for i in range(n)]
     sh = wk("2026-11-02", 4) + wk("2026-11-09", 2) + wk("2026-11-16", 4) + wk("2026-11-23", 2)
-    r = calc.calculate_pay(sh, W, "under5")
+    r = calc.calculate_pay(sh, W, "under5", period_start="2026-11-02", period_end="2026-11-29")
     assert [w["weekly_allowance"]["hours"] for w in r["weeks"]] == [3, 3, 3, 3]
     assert item(r, "주휴수당") == 12 * W == 123840
 
@@ -487,3 +487,101 @@ def test_input_guards():
 def test_tiny_pay_not_applicable():
     r = calc.compare_deductions(30000, 2026)
     assert r["four_insurances_employee_share"]["applicable"] is False
+
+
+# 63 기간 끝 없이 기록이 주 중간에 끝나면 그 주는 주 평균에서 빼고 판정 보류
+# 12/28·29·31 각 5h(첫 주 15h) + 2027-01-04 5h, 시급 10,500 -> 첫 주 주휴 15/40x8 = 3h = 31,500, 총 20h x 10,500 + 31,500 = 241,500
+def test_tail_week_excluded_from_average():
+    sh = [dict(date=d, start="09:00", end="14:00") for d in ["2026-12-28", "2026-12-29", "2026-12-31", "2027-01-04"]]
+    r = calc.calculate_pay(sh, 10500, "5plus")
+    assert r["gross_pay"] == 241500
+    assert [w["weekly_allowance"]["status"] for w in r["weeks"]] == ["paid", "carried_over"]
+
+
+# 64 11/2~27 평일 4.5h(주 22.5h) + 11/30 하루 -> 1~4주 각 4.5h, 11/30 주는 판정 보류 (주휴 합 18h)
+def test_month_tail_day():
+    import datetime as dt
+    days = [dt.date(2026, 11, d).isoformat() for d in range(2, 31) if dt.date(2026, 11, d).weekday() < 5]
+    r = calc.calculate_pay(week(days, "09:00", "13:30"), 9500, "5plus")
+    assert r["hours"]["weekly_allowance"] == 18 and r["weeks"][-1]["weekly_allowance"]["status"] == "carried_over"
+
+
+# 65 계약 주 40h·1일 8h, 4/27~4/30 근무, 5/1 근로자의날 휴무(scheduled_days 없음) -> 주 5일로 추정, 유급휴일 8h x 10,320 = 82,560, 결근 경고 없음
+def test_labor_day_off_inferred_from_contract():
+    sh = week(["2026-04-27", "2026-04-28", "2026-04-29", "2026-04-30"], "09:00", "18:00", 60)
+    r = calc.calculate_pay(sh, W, "5plus", contract_weekly_hours=40, contract_daily_hours=8,
+                           holidays=[{"date": "2026-05-01", "kind": "labor_day"}])
+    assert item(r, "유급휴일") == 82560
+    assert not any("결근이 있었는지" in w for w in r["warnings"])
+
+
+# 66 4명 이하, 계약 40h, 10/9 공휴일 휴무 -> 공휴일 유급 없음(정상), 결근 오경고 없음
+def test_under5_public_holiday_no_absence_warning():
+    sh = week(["2026-10-05", "2026-10-06", "2026-10-07", "2026-10-08"], "09:00", "18:00", 60)
+    r = calc.calculate_pay(sh, W, "under5", contract_weekly_hours=40, contract_daily_hours=8,
+                           holidays=[{"date": "2026-10-09", "kind": "public"}])
+    assert "유급휴일" not in json.dumps(r["items"], ensure_ascii=False)
+    assert not any("결근이 있었는지" in w for w in r["warnings"])
+
+
+# 67 4대보험 비적용이면 대표 실수령액(net)은 세전 그대로
+def test_not_applicable_net_is_gross():
+    fi = calc.compare_deductions(30000, 2026)["four_insurances_employee_share"]
+    assert (fi["net"], fi["total"]) == (30000, 0)
+
+
+# 68 최저임금 미만 시급의 주휴수당은 최저임금 기준액도 제시: 주 20h -> 4h x 10,320 = 41,280
+def test_weekly_allowance_at_min_wage():
+    assert calc.weekly_allowance(20, 9000)["amount_at_minimum_wage"] == 41280
+
+
+# 69 받은 돈이 계산액보다 많아도(과지급) 정상 응답: 3.5h x 10,500 = 36,750, 받은 40,000 -> 3,250원 많음
+def test_overpaid_no_crash():
+    from albapay import statement
+    sh = [dict(date="2026-11-02", start="09:00", end="13:00", break_minutes=30)]
+    r = calc.calculate_pay(sh, 10500, "5plus", already_paid=40000)
+    assert r["paid_check"]["difference"] == -3250 and "3,250원" in r["paid_check"]["message"]
+    assert "많습니다" in statement.render(r, "worker_request")["text"]
+    assert "많습니다" in statement.render(r, "employer_statement")["text"]
+    r2 = calc.calculate_pay(sh, 10500, "5plus", already_paid=36750)
+    assert r2["paid_check"]["difference"] == 0 and "맞습니다" in statement.render(r2)["text"]
+
+
+# 70 최저임금 미달 + 과지급(받은 돈이 약속 시급 계산보다 많음): 부족액만큼 덜 받은 돈
+# 9,000원 x 4h = 36,000, 받은 40,000(4,000 많음), 최저임금 부족 (10,320-9,000) x 4 = 5,280 -> 덜 받은 돈 5,280 - 0
+def test_min_wage_with_overpay():
+    r = calc.calculate_pay([dict(date="2026-11-02", start="09:00", end="13:00")], 9000, "under5", already_paid=40000)
+    assert r["paid_check"]["minimum_wage_shortfall"] == 5280 and r["paid_check"]["total_underpaid"] == 5280
+
+
+# 71 초단시간(계약 주 9h) 근로자는 공휴일 유급휴일·휴일 가산 없음 (근로기준법 제18조 제3항)
+# 10/5·10/7 각 10~15시 휴게 30분 = 9h x 10,500 = 94,500
+def test_ultra_short_no_paid_holiday():
+    sh = week(["2026-10-05", "2026-10-07"], "10:00", "15:00", 30)
+    r = calc.calculate_pay(sh, 10500, "5plus", contract_weekly_hours=9, contract_daily_hours=4.5,
+                           holidays=[{"date": "2026-10-05", "kind": "public"}])
+    assert r["gross_pay"] == 94500 and any("초단시간" in n for n in r["notes"])
+
+
+# 72 1일 소정근로시간을 모르고 휴일 하루만 기록 -> 8시간 가정하지 않고 경고
+def test_unknown_daily_hours_not_assumed():
+    r = calc.calculate_pay([dict(date="2026-10-09", start="09:00", end="20:00", break_minutes=60)], 10500, "5plus",
+                           holidays=[{"date": "2026-10-09", "kind": "public"}])
+    assert "유급휴일" not in json.dumps(r["items"], ensure_ascii=False)
+    assert any("1일 소정근로시간을 몰라" in w for w in r["warnings"])
+
+
+# 73 음수 지급액은 오류
+def test_negative_paid():
+    with pytest.raises(InputError, match="0 이상"):
+        calc.calculate_pay([dict(date="2026-11-02", start="09:00", end="13:00")], W, "5plus", already_paid=-100)
+
+
+# 74 정산 기간의 공휴일(10/5 개천절 대체공휴일, 10/9 한글날)을 holidays 에 안 넣으면 경고(5명 이상)
+def test_known_holiday_warning():
+    sh = week(["2026-10-06", "2026-10-07", "2026-10-08"], "09:00", "18:00", 60)
+    r = calc.calculate_pay(sh, W, "5plus", period_start="2026-10-05", period_end="2026-10-11")
+    w = [x for x in r["warnings"] if "holidays 에 없습니다" in x]
+    assert w and "2026-10-05" in w[0] and "2026-10-09" in w[0]
+    r2 = calc.calculate_pay(sh, W, "under5", period_start="2026-10-05", period_end="2026-10-11")
+    assert not any("holidays 에 없습니다" in x for x in r2["warnings"])

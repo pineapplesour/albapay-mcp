@@ -9,7 +9,8 @@ from typing import Annotated, Literal, Optional
 
 from fastmcp import FastMCP
 from fastmcp.exceptions import ToolError
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
+from fastmcp.server.middleware import Middleware, MiddlewareContext
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
@@ -26,7 +27,32 @@ INSTRUCTIONS = """알바 급여 정산기: 한국 근로기준법·최저임금�
 4) 필요하면 compare_deductions(실수령액), write_pay_message(카톡 문안)를 이어 부른다.
 숫자는 도구 결과를 그대로 전하고, 도구 결과의 warnings 와 disclaimer 를 사용자에게 함께 알려 준다. 계산식은 도구가 준 calc/reason 문장을 인용한다."""
 
+
+FIELD_KO = {"shifts": "근무 기록(shifts)", "hourly_wage": "시급(hourly_wage)", "workplace_size": "사업장 규모(workplace_size: under5/5plus)",
+            "date": "날짜(date, YYYY-MM-DD)", "start": "시작 시각(start, HH:MM)", "end": "종료 시각(end, HH:MM)", "year": "연도(year)",
+            "weekly_hours": "주 근로시간(weekly_hours)", "gross_monthly_pay": "세전 월 급여(gross_monthly_pay)", "kind": "휴일 종류(kind)"}
+TYPE_KO = {"missing_argument": "빠졌습니다", "missing": "빠졌습니다", "int_parsing": "숫자(정수)로 넣어 주세요", "int_type": "숫자(정수)로 넣어 주세요",
+           "float_parsing": "숫자로 넣어 주세요", "float_type": "숫자로 넣어 주세요", "literal_error": "정해진 값 중 하나로 넣어 주세요",
+           "bool_parsing": "true/false 로 넣어 주세요", "list_type": "목록으로 넣어 주세요", "string_type": "문자열로 넣어 주세요",
+           "unexpected_keyword_argument": "이 도구에 없는 인자입니다"}
+
+
+class KoreanValidation(Middleware):
+    """입력 형식 오류(pydantic)를 한국어 안내로 바꾼다."""
+
+    async def on_call_tool(self, context: MiddlewareContext, call_next):
+        try:
+            return await call_next(context)
+        except ValidationError as e:
+            msgs = []
+            for er in e.errors()[:5]:
+                loc = [str(x) for x in er.get("loc", ()) if not isinstance(x, int)]
+                name = loc[-1] if loc else "입력"
+                msgs.append(f"{FIELD_KO.get(name, name)}: {TYPE_KO.get(er.get('type', ''), '형식이 맞지 않습니다')}")
+            raise ToolError("입력 형식 오류 - " + "; ".join(msgs) + ". 고친 뒤 다시 호출해 주세요.")
+
 mcp = FastMCP(name="알바 급여 정산기 (albapay)", instructions=INSTRUCTIONS)
+mcp.add_middleware(KoreanValidation())
 
 
 class ShiftIn(BaseModel):
@@ -109,6 +135,7 @@ def calculate_pay(
     주휴시간 = 주 소정근로시간/40 x 8, 최대 8시간. 계약 시간을 모르고 주마다 시간이 다르면 기간 주 평균으로 판정),
     5명 이상 사업장의 연장(1일 8시간·1주 40시간 초과)·야간(22~06시)·휴일(휴일 날짜 0~24시 근무) 가산.
     공휴일(5명 이상)·근로자의날(모든 사업장)은 일했거나 원래 근무 요일이면 1일 소정근로시간분 유급휴일 수당을 따로 계산한다.
+    정산 기간의 2026·2027년 공휴일이 holidays 에 없으면 경고한다. 주 15시간 미만(초단시간)은 유급휴일·휴일 가산이 없다.
     최저임금은 근무일의 연도별로 확인하고, 미달이면 paid_check.total_underpaid 에 차액과 최저임금 부족액을 합산한다. 계약 시간보다 적게 일한 주, 휴일 표시 없는 일요일 근무는 경고한다. 겹친 근무, 시작=종료 근무, 결근일과 근무 기록 충돌은 오류로 돌려준다.
     항목별 금액과 계산식, 주별 주휴 판정 이유, 최저임금 미달 여부와 부족액, already_paid 와의 차액(주휴수당 누락 추정 포함),
     경고와 법 조문을 돌려준다. 같은 입력이면 항상 같은 결과가 나온다."""

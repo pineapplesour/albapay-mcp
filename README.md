@@ -20,7 +20,7 @@ docker build -t albapay . && docker run -p 8080:8080 albapay
 ## 테스트
 ```bash
 pip install pytest httpx
-python -m pytest -q tests                          # 골든 65건 + HTTP E2E 14건 (서버 자동 기동)
+python -m pytest -q tests                          # 골든 77건 + HTTP E2E 15건 (서버 자동 기동)
 ALBAPAY_URL=https://<배포주소>/mcp python -m pytest -q tests/test_e2e_http.py   # 배포본 점검
 ```
 
