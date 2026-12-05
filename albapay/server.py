@@ -254,7 +254,7 @@ def get_pay_rules(
 @mcp.custom_route("/", methods=["GET"])
 async def root(_: Request) -> JSONResponse:
     return JSONResponse({"name": "albapay", "mcp_endpoint": "/mcp", "transport": "streamable-http",
-                         "tools": 7, "auth": "none", "llm": "none"})
+                         "tools": 7, "auth": "none", "llm": "none", "egress": "blocked"})
 
 
 @mcp.custom_route("/healthz", methods=["GET"])
@@ -269,5 +269,7 @@ def create_app():
 app = create_app()
 
 if __name__ == "__main__":
+    from . import egress_guard
+    egress_guard.install()  # 서버 프로세스는 루프백 밖으로 연결·이름 풀이를 못 한다(외부 전송 없음을 코드로 강제)
     import uvicorn
     uvicorn.run(app, host=os.environ.get("HOST", "0.0.0.0"), port=int(os.environ.get("PORT", "8000")), log_level="info")
