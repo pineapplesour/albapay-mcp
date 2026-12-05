@@ -9,6 +9,7 @@ from typing import Annotated, Literal, Optional
 
 from fastmcp import FastMCP
 from fastmcp.exceptions import ToolError
+from fastmcp.exceptions import ValidationError as FastMCPValidationError
 from pydantic import BaseModel, Field, ValidationError
 from fastmcp.server.middleware import Middleware, MiddlewareContext
 from starlette.requests import Request
@@ -43,7 +44,12 @@ class KoreanValidation(Middleware):
     async def on_call_tool(self, context: MiddlewareContext, call_next):
         try:
             return await call_next(context)
-        except ValidationError as e:
+        except (ValidationError, FastMCPValidationError) as e:
+            # fastmcp 4 는 pydantic 오류를 fastmcp ValidationError 로 감싸 던진다(원본은 __cause__)
+            if not isinstance(e, ValidationError):
+                if not isinstance(e.__cause__, ValidationError):
+                    raise
+                e = e.__cause__
             msgs = []
             for er in e.errors()[:5]:
                 loc = [str(x) for x in er.get("loc", ()) if not isinstance(x, int)]
