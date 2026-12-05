@@ -11,9 +11,9 @@
 ## 실행
 ```bash
 pip install -r requirements.txt
-PORT=8080 python -m albapay.server      # http://localhost:8080/mcp
+PORT=8000 python -m albapay.server      # http://localhost:8000/mcp
 # 또는
-docker build -t albapay . && docker run -p 8080:8080 albapay
+docker build -t albapay . && docker run -p 8000:8000 albapay
 ```
 상태 확인: `GET /healthz` → `{"ok": true}`
 

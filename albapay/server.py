@@ -1,6 +1,6 @@
 """알바 급여 정산기 - 원격 MCP 서버 (Streamable HTTP, 무상태, 무인증, LLM 호출 없음).
 
-실행: python -m albapay.server   (PORT 환경변수, 기본 8080, 경로 /mcp)
+실행: python -m albapay.server   (PORT 환경변수, 기본 8000, 경로 /mcp)
 """
 from __future__ import annotations
 
@@ -264,4 +264,4 @@ app = create_app()
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run(app, host=os.environ.get("HOST", "0.0.0.0"), port=int(os.environ.get("PORT", "8080")), log_level="info")
+    uvicorn.run(app, host=os.environ.get("HOST", "0.0.0.0"), port=int(os.environ.get("PORT", "8000")), log_level="info")
